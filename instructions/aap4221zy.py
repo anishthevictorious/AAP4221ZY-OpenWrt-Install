@@ -5,29 +5,62 @@ config backup, decrypts it, patches UserLevel/SSH/Telnet, re-encrypts it,
 and uploads it back — no manual cookie copy-paste needed.
 
 Setup (one time):
-    pip install playwright
+    pip install playwright pycryptodome
     playwright install chromium
 
 Usage:
     python3 aap4221zy.py --host 192.168.1.1 --password "your_admin_password"
 """
 import argparse
+import hashlib
 import re
-import subprocess
 import sys
 import time
 from pathlib import Path
 
+from Crypto.Cipher import AES
+from Crypto.Random import get_random_bytes
+
 KEY = "eqceIcM3cBmbUnysiUw4uG4aVaPE31mh"
 
 
+def _evp_bytes_to_key(password: bytes, salt: bytes, key_len=32, iv_len=16):
+    """Re-implements OpenSSL's -md MD5 EVP_BytesToKey KDF."""
+    d = d_i = b""
+    while len(d) < key_len + iv_len:
+        d_i = hashlib.md5(d_i + password + salt).digest()
+        d += d_i
+    return d[:key_len], d[key_len:key_len + iv_len]
+
+
+def _pkcs7_unpad(data: bytes) -> bytes:
+    pad_len = data[-1]
+    return data[:-pad_len]
+
+
+def _pkcs7_pad(data: bytes) -> bytes:
+    pad_len = 16 - (len(data) % 16)
+    return data + bytes([pad_len]) * pad_len
+
+
 def openssl(mode: str, infile: Path, outfile: Path):
-    cmd = [
-        "openssl", "aes-256-cbc", "-md", "MD5", "-k", KEY,
-        "-d" if mode == "d" else "-e",
-        "-in", str(infile), "-out", str(outfile),
-    ]
-    subprocess.run(cmd, check=True)
+    """Pure-Python stand-in for `openssl aes-256-cbc -md MD5 -k KEY` —
+    no external openssl.exe needed (fixes WinError 2 on Windows)."""
+    key = KEY.encode()
+    if mode == "d":
+        data = infile.read_bytes()
+        if data[:8] != b"Salted__":
+            sys.exit(f"{infile} does not look like an OpenSSL-salted file (bad header).")
+        salt, ciphertext = data[8:16], data[16:]
+        aes_key, iv = _evp_bytes_to_key(key, salt)
+        cipher = AES.new(aes_key, AES.MODE_CBC, iv)
+        outfile.write_bytes(_pkcs7_unpad(cipher.decrypt(ciphertext)))
+    else:
+        plaintext = infile.read_bytes()
+        salt = get_random_bytes(8)
+        aes_key, iv = _evp_bytes_to_key(key, salt)
+        cipher = AES.new(aes_key, AES.MODE_CBC, iv)
+        outfile.write_bytes(b"Salted__" + salt + cipher.encrypt(_pkcs7_pad(plaintext)))
 
 
 def patch_xml(path: Path):
